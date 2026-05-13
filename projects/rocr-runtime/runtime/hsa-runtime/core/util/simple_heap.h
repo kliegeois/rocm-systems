@@ -53,6 +53,20 @@
 
 #include "core/util/utils.h"
 
+// GPU ASAN shadow poisoning helpers.
+// When memory is returned to the pool (freed) we poison the shadow so
+// any stale GPU access is caught.  When memory is recycled from the pool
+// (allocated) we unpoison it so the new owner can access it cleanly.
+// These macros compile to nothing when ASAN is not enabled.
+#if defined(__SANITIZE_ADDRESS__) || (defined(__clang__) && __has_feature(address_sanitizer))
+#include <sanitizer/asan_interface.h>
+#define SIMPLE_HEAP_POISON(addr, size) __asan_poison_memory_region((void*)(addr), (size))
+#define SIMPLE_HEAP_UNPOISON(addr, size) __asan_unpoison_memory_region((void*)(addr), (size))
+#else
+#define SIMPLE_HEAP_POISON(addr, size) ((void)0)
+#define SIMPLE_HEAP_UNPOISON(addr, size) ((void)0)
+#endif
+
 namespace rocr {
 
 template <typename Allocator> class SimpleHeap {
@@ -160,6 +174,9 @@ template <typename Allocator> class SimpleHeap {
         free_fragment = free_list_.insert(std::make_pair(size - bytes, base + bytes));
         frag_map[base + bytes] = makeFragment(free_fragment, size - bytes);
       }
+      // Unpoison the recycled range before returning it to the caller.
+      // The matching poison call is in free() when this fragment was returned to the pool.
+      SIMPLE_HEAP_UNPOISON(base, bytes);
       return reinterpret_cast<void*>(base);
     }
 
@@ -194,6 +211,9 @@ template <typename Allocator> class SimpleHeap {
       }
     }
 
+    // Unpoison the range before returning it: may be a recycled block from block_cache_
+    // (poisoned when it was cached) or a fresh block (benign no-op if never poisoned).
+    SIMPLE_HEAP_UNPOISON(base, bytes);
     return reinterpret_cast<void*>(base);
   }
 
@@ -273,6 +293,10 @@ template <typename Allocator> class SimpleHeap {
       if (discard) {
         block_allocator_.free(reinterpret_cast<void*>(block.base_ptr_), block.length_);
       } else {
+        // Poison the whole block before caching it so that any stale GPU access
+        // to this VA range is caught by ASAN.  Matching unpoison is in alloc()
+        // when the block is pulled back out of block_cache_.
+        SIMPLE_HEAP_POISON(block.base_ptr_, block.length_);
         block_cache_.push_back(block);
         cache_size_ += block.length_;
         in_use_size_ -= block.length_;
@@ -286,6 +310,11 @@ template <typename Allocator> class SimpleHeap {
 
     // Don't report free memory if discarding the fragment.
     if (discard) return true;
+
+    // Poison the freed fragment before inserting it into the free-list so that
+    // any stale GPU access to this VA is caught by ASAN.  Matching unpoison is
+    // in alloc() when the fragment is recycled from free_list_.
+    SIMPLE_HEAP_POISON(fragment->first, fragment->second.size);
 
     // Report free fragment
     const auto& freeEntry =

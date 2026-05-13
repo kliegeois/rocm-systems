@@ -8,6 +8,18 @@
 #include "hip_vm.hpp"
 #include "platform/command.hpp"
 
+// GPU ASAN shadow poisoning for the stream-ordered memory pool.
+// When hipFreeAsync returns memory to the free-heap we poison it; when
+// hipMallocAsync recycles it we unpoison it.  Compiles to nothing without ASAN.
+#if defined(__SANITIZE_ADDRESS__) || (defined(__clang__) && __has_feature(address_sanitizer))
+#include <sanitizer/asan_interface.h>
+#define HIP_POOL_POISON(ptr, size) __asan_poison_memory_region((ptr), (size))
+#define HIP_POOL_UNPOISON(ptr, size) __asan_unpoison_memory_region((ptr), (size))
+#else
+#define HIP_POOL_POISON(ptr, size) ((void)0)
+#define HIP_POOL_UNPOISON(ptr, size) ((void)0)
+#endif
+
 namespace hip {
 
 // ================================================================================================
@@ -214,6 +226,11 @@ void* MemoryPool::AllocateMemory(size_t size, Stream* stream, void* dptr) {
     }
   } else {
     dev_ptr = memory->getSvmPtr();
+    // This allocation was recycled from the free-heap (previously returned via
+    // hipFreeAsync).  The matching HIP_POOL_POISON call in FreeMemory poisoned
+    // the GPU ASAN shadow for this VA.  Unpoison it before handing it back so
+    // kernels can access the memory without false-positive heap-use-after-free.
+    HIP_POOL_UNPOISON(dev_ptr, size);
   }
   // Place the allocated memory into the busy heap
   ts.AddSafeStream(stream);
@@ -300,6 +317,11 @@ bool MemoryPool::FreeMemory(amd::Memory* memory, Stream* stream, Event* event) {
       // Assume a safe release from hipFree() if stream is nullptr
       ts.SetEvent(nullptr);
     }
+    // Poison the GPU ASAN shadow for this VA range before returning it to the
+    // free-heap.  Any GPU access to this memory after hipFreeAsync will now be
+    // caught as heap-use-after-free.  The matching unpoison is in AllocateMemory
+    // when the block is recycled back to a caller.
+    HIP_POOL_POISON(memory->getSvmPtr(), memory->getSize());
     free_heap_.AddMemory(memory, ts);
   }
 
